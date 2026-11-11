@@ -266,6 +266,11 @@ impl Aggregation {
         !matches!(self.send_state, None | Some(EventSendState::Sent { .. }))
     }
 
+    /// The id of the reaction event itself, once it has one.
+    fn reaction_event_id(&self) -> Option<OwnedEventId> {
+        as_variant!(&self.own_id, TimelineEventItemId::EventId(event_id) => event_id.clone())
+    }
+
     /// Apply an aggregation in-place to a given [`TimelineItemContent`].
     ///
     /// In case of success, returns an enum indicating whether the applied
@@ -339,7 +344,11 @@ impl Aggregation {
                 } else {
                     event.to_mut().reactions_mut().entry(key.clone()).or_default().insert(
                         sender.clone(),
-                        ReactionInfo { timestamp: *timestamp, send_state: self.send_state.clone() },
+                        ReactionInfo {
+                            timestamp: *timestamp,
+                            send_state: self.send_state.clone(),
+                            event_id: self.reaction_event_id(),
+                        },
                     );
 
                     ApplyAggregationResult::UpdatedItem
@@ -494,6 +503,7 @@ impl Aggregation {
                     && info.send_state.is_some()
                 {
                     info.send_state = self.send_state.clone();
+                    info.event_id = self.reaction_event_id();
                     true
                 } else {
                     false
@@ -706,7 +716,11 @@ impl Aggregations {
                     {
                         cowed.to_mut().reactions_mut().entry(key.clone()).or_default().insert(
                             sender.clone(),
-                            ReactionInfo { timestamp, send_state: previous.send_state.clone() },
+                            ReactionInfo {
+                                timestamp,
+                                send_state: previous.send_state.clone(),
+                                event_id: previous.reaction_event_id(),
+                            },
                         );
                     }
 
