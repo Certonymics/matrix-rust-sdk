@@ -92,7 +92,7 @@ pub fn receive_all_members_benchmark(c: &mut Criterion) {
 
     group.bench_function(BenchmarkId::new("Handle /members request [SQLite]", name), |b| {
         b.to_async(&runtime).iter(|| async {
-            base_client.receive_all_members(&room_id, &request, &response).await.unwrap();
+            base_client.receive_all_members(&room_id, &request, &response, 0).await.unwrap();
         });
     });
 
@@ -154,7 +154,7 @@ pub fn members_benchmark(c: &mut Criterion) {
     let request = get_member_events::v3::Request::new(room_id.clone());
     let response = get_member_events::v3::Response::new(member_events);
     runtime
-        .block_on(base_client.receive_all_members(&room_id, &request, &response))
+        .block_on(base_client.receive_all_members(&room_id, &request, &response, 0))
         .expect("Could not receive the members");
 
     let room = base_client.get_room(&room_id).unwrap();

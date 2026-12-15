@@ -905,12 +905,17 @@ impl BaseClient {
     ///
     /// - `room_id` - The room id this response belongs to.
     /// - `response` - The raw response that was received from the server.
+    /// - `members_missing_count` - The [`Room::members_missing_count`] from
+    ///   before the request was sent. If the members have been marked as missing
+    ///   since then, the response may predate the change that caused it: its
+    ///   members are stored, but the room still misses members.
     #[instrument(skip_all, fields(?room_id))]
     pub async fn receive_all_members(
         &self,
         room_id: &RoomId,
         request: &api::membership::get_member_events::v3::Request,
         response: &api::membership::get_member_events::v3::Response,
+        members_missing_count: u64,
     ) -> Result<()> {
         if request.membership.is_some() || request.not_membership.is_some() || request.at.is_some()
         {
@@ -999,7 +1004,9 @@ impl BaseClient {
             let state_store_guard = self.state_store_lock().lock().await;
 
             let mut room_info = room.clone_info();
-            room_info.mark_members_synced();
+            if room.members_missing_count() == members_missing_count {
+                room_info.mark_members_synced();
+            }
             context.state_changes.add_room(room_info);
 
             processors::changes::save_and_apply(
@@ -1010,6 +1017,13 @@ impl BaseClient {
                 None,
             )
             .await?;
+
+            // The members can be marked as missing without the state store
+            // lock. The changes just applied overwrote a mark set while they
+            // were being saved.
+            if room.members_missing_count() != members_missing_count {
+                room.mark_members_missing();
+            }
         }
 
         let _ = room.room_member_updates_sender.send(RoomMembersUpdate::FullReload);
@@ -1876,7 +1890,7 @@ mod tests {
         )]);
 
         // It's correctly processed,
-        client.receive_all_members(room_id, &request, &response).await.unwrap();
+        client.receive_all_members(room_id, &request, &response, 0).await.unwrap();
 
         let room = client.get_room(room_id).unwrap();
 
@@ -1945,7 +1959,7 @@ mod tests {
         )]);
 
         // It's correctly processed,
-        client.receive_all_members(room_id, &request, &response).await.unwrap();
+        client.receive_all_members(room_id, &request, &response, 0).await.unwrap();
 
         let room = client.get_room(room_id).unwrap();
 
@@ -1988,7 +2002,7 @@ mod tests {
                 .into_raw(),
         ]);
 
-        client.receive_all_members(room_id, &request, &response).await.unwrap();
+        client.receive_all_members(room_id, &request, &response, 0).await.unwrap();
 
         let room = client.get_room(room_id).unwrap();
         let member = room.get_member(joined_user_id).await.expect("ok").expect("exists");
@@ -2016,7 +2030,7 @@ mod tests {
                 .into_raw(),
         ]);
 
-        client.receive_all_members(room_id, &request, &response).await.unwrap();
+        client.receive_all_members(room_id, &request, &response, 0).await.unwrap();
 
         // Then both display names are ambiguous.
         let room = client.get_room(room_id).unwrap();

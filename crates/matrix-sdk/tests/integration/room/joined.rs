@@ -1,16 +1,17 @@
 use std::{
     collections::BTreeSet,
+    future::IntoFuture,
     pin::pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, mpsc},
     time::Duration,
 };
 
 use assert_matches::assert_matches;
-use futures_util::future::join_all;
+use futures_util::{future::join_all, poll};
 use matrix_sdk::{
     assert_next_with_timeout, assert_recv_with_timeout,
     room::{Receipts, RoomMemberRole, edit::EditedContent},
-    test_utils::mocks::MatrixMockServer,
+    test_utils::mocks::{MatrixMockServer, encryption::PendingToDeviceMessages},
 };
 use matrix_sdk_base::{EncryptionState, RoomMembersUpdate, RoomState};
 use matrix_sdk_common::executor::spawn;
@@ -31,7 +32,7 @@ use ruma::{
         RoomAccountDataEventType, StateEventType, TimelineEventType,
         receipt::ReceiptThread,
         room::{
-            member::MembershipState,
+            member::{MembershipState, RoomMemberEvent},
             message::{RoomMessageEventContent, RoomMessageEventContentWithoutRelation},
         },
     },
@@ -42,7 +43,8 @@ use ruma::{profile::ProfileFieldValue, room_id};
 use serde_json::json;
 use strass::assert_let;
 use stream_assert::assert_pending;
-use tokio::time::sleep;
+use tokio::{sync::Notify, time::sleep};
+use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::method};
 
 #[async_test]
 async fn test_invite_user_by_id() {
@@ -658,6 +660,85 @@ async fn test_fetch_members_deduplication() {
 
     // Wait on all of them at once.
     join_all(tasks).await;
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_message_after_invite_does_not_rely_on_older_members_request() {
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let (alice, bob) = server.set_up_alice_and_bob_for_encryption().await;
+    let alice_id = alice.user_id().unwrap();
+    let bob_id = bob.user_id().unwrap();
+
+    let room_id = TestRoom::Default;
+    let f = EventFactory::new().room(room_id).sender(alice_id);
+    server
+        .mock_sync()
+        .ok_and_run(&alice, |builder| {
+            builder.add_joined_room(
+                JoinedRoomBuilder::new(room_id)
+                    .add_state_event(f.create(alice_id, RoomVersionId::V1))
+                    .add_state_event(f.room_encryption()),
+            );
+        })
+        .await;
+    let room = alice.get_room(room_id.into()).unwrap();
+
+    // The answer to the first request, without Bob, is held until Bob has been
+    // invited. A responder that waits blocks its whole server, so this one gets
+    // a server of its own.
+    let older_server = MockServer::start().await;
+    let older_asked = Arc::new(Notify::new());
+    let asked = older_asked.clone();
+    let (release, released) = mpsc::channel::<()>();
+    let released = Mutex::new(released);
+    let older_answer = ResponseTemplate::new(200)
+        .set_body_json(json!({ "chunk": [f.member(alice_id).into_raw::<RoomMemberEvent>()] }));
+    Mock::given(method("GET"))
+        .respond_with(move |_: &Request| {
+            asked.notify_one();
+            let _ = released.lock().unwrap().recv();
+            older_answer.clone()
+        })
+        .mount(&older_server)
+        .await;
+    server
+        .mock_get_members()
+        .respond_with(
+            ResponseTemplate::new(307).insert_header("location", older_server.uri().as_str()),
+        )
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount()
+        .await;
+    server
+        .mock_get_members()
+        .ok(vec![f.member(alice_id).into_raw(), f.member(alice_id).invited(bob_id).into_raw()])
+        .mount()
+        .await;
+    server.mock_invite_user_by_id().ok().mock_once().mount().await;
+    server.mock_room_send().ok(event_id!("$1")).mock_once().mount().await;
+    let room_keys = Arc::new(Mutex::new(PendingToDeviceMessages::default()));
+    let _guard = server.capture_put_to_device_traffic(room_keys.clone()).await;
+
+    let older_request = spawn({
+        let room = room.clone();
+        async move { room.sync_members().await }
+    });
+    older_asked.notified().await;
+
+    room.invite_user_by_id(bob_id).await.unwrap();
+
+    // The message starts while the older request is still in flight.
+    let mut message = room.send(RoomMessageEventContent::text_plain("Welcome, Bob")).into_future();
+    assert!(poll!(message.as_mut()).is_pending());
+    release.send(()).unwrap();
+
+    message.await.unwrap();
+    older_request.await.unwrap().unwrap();
+
+    assert!(room_keys.lock().unwrap().contains_key(bob_id), "Bob got no room key");
 }
 
 #[async_test]

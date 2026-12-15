@@ -14,7 +14,10 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
-    sync::{Arc, atomic::AtomicBool},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
 };
 
 use as_variant::as_variant;
@@ -623,6 +626,14 @@ pub struct RoomInfo {
     /// Flag remembering if the room members are synced.
     pub(crate) members_synced: bool,
 
+    /// How many times the room members have been marked as missing, see
+    /// [`Room::members_missing_count`].
+    ///
+    /// The clones of a `RoomInfo` share the count, so it keeps a mark that
+    /// `members_synced` loses when a clone made before it is written back.
+    #[serde(skip)]
+    pub(crate) members_missing_count: Arc<AtomicU64>,
+
     /// The prev batch of this room we received during the last sync.
     pub(crate) last_prev_batch: Option<String>,
 
@@ -691,6 +702,7 @@ impl RoomInfo {
             notification_counts: Default::default(),
             summary: Default::default(),
             members_synced: false,
+            members_missing_count: Default::default(),
             last_prev_batch: None,
             sync_info: SyncInfo::NoState,
             encryption_state_synced: false,
@@ -742,6 +754,7 @@ impl RoomInfo {
     /// Mark this Room as still missing member information.
     pub fn mark_members_missing(&mut self) {
         self.members_synced = false;
+        self.members_missing_count.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Returns whether the room members are synced.
@@ -1577,6 +1590,7 @@ mod tests {
                 active_service_members: None,
             },
             members_synced: true,
+            members_missing_count: Default::default(),
             last_prev_batch: Some("pb".to_owned()),
             sync_info: SyncInfo::FullySynced,
             encryption_state_synced: true,

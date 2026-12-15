@@ -1100,10 +1100,25 @@ impl Room {
     }
 
     pub(crate) async fn request_members(&self) -> Result<()> {
+        self.send_members_request().await?;
+
+        // The request may have been in flight since before the members were
+        // last marked as missing, and then they still are after its response.
+        // Any request joined now was sent after this call.
+        if !self.are_members_synced() {
+            self.send_members_request().await?;
+        }
+
+        Ok(())
+    }
+
+    /// Send a `/members` request, or wait for the one in flight for this room.
+    async fn send_members_request(&self) -> Result<()> {
         self.client
             .locks()
             .members_request_deduplicated_handler
             .run(self.room_id().to_owned(), async move {
+                let members_missing_count = self.members_missing_count();
                 let request = get_member_events::v3::Request::new(self.inner.room_id().to_owned());
                 let response = self
                     .client
@@ -1121,6 +1136,7 @@ impl Room {
                     self.room_id(),
                     &request,
                     &response,
+                    members_missing_count,
                 ))
                 .await?;
 
