@@ -14,8 +14,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    mem,
-    sync::Arc,
+    sync::{Arc, atomic::Ordering},
 };
 
 use bitflags::bitflags;
@@ -68,9 +67,22 @@ impl Room {
     /// Mark this Room as still missing member information.
     pub fn mark_members_missing(&self) {
         self.info.update_if(|info| {
-            // notify observable subscribers only if the previous value was false
-            mem::replace(&mut info.members_synced, false)
+            // notify observable subscribers only if the members were synced
+            let were_synced = info.members_synced;
+            info.mark_members_missing();
+            were_synced
         })
+    }
+
+    /// How many times this Room has been marked as missing member information
+    /// since it was loaded.
+    ///
+    /// To be read before sending a `/members` request, and given to
+    /// [`BaseClient::receive_all_members`] with its response.
+    ///
+    /// [`BaseClient::receive_all_members`]: crate::BaseClient::receive_all_members
+    pub fn members_missing_count(&self) -> u64 {
+        self.info.read().members_missing_count.load(Ordering::SeqCst)
     }
 
     /// Get the `RoomMember`s of this room that are known to the store, with the
