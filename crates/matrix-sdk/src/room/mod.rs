@@ -1036,16 +1036,13 @@ impl Room {
     }
 
     pub(crate) async fn request_members(&self) -> Result<()> {
-        // A request already in flight may predate the last time the members
-        // were marked as missing, and then they still are after its response.
-        // Any request the second round finds in flight was sent after this
-        // call.
-        for _ in 0..2 {
-            self.send_members_request().await?;
+        self.send_members_request().await?;
 
-            if self.are_members_synced() {
-                break;
-            }
+        // The request may have been in flight since before the members were
+        // last marked as missing, and then they still are after its response.
+        // Any request joined now was sent after this call.
+        if !self.are_members_synced() {
+            self.send_members_request().await?;
         }
 
         Ok(())

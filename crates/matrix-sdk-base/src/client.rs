@@ -980,6 +980,13 @@ impl BaseClient {
                 None,
             )
             .await?;
+
+            // The members can be marked as missing without the state store lock.
+            // The changes just applied overwrote a mark set while they were
+            // being saved.
+            if room.members_missing_count() != members_missing_count {
+                room.mark_members_missing();
+            }
         }
 
         let _ = room.room_member_updates_sender.send(RoomMembersUpdate::FullReload);

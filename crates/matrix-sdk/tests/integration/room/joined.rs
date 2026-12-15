@@ -42,7 +42,7 @@ use ruma::{
 };
 use serde_json::json;
 use stream_assert::assert_pending;
-use tokio::{sync::oneshot, time::sleep};
+use tokio::{sync::Notify, time::sleep};
 use wiremock::{
     Mock, MockServer, Request, ResponseTemplate,
     matchers::{body_json, body_partial_json, header, method, path_regex},
@@ -807,15 +807,15 @@ async fn test_message_after_invite_does_not_rely_on_older_members_request() {
     // invited. A responder that waits blocks its whole server, so this one gets
     // a server of its own.
     let older_server = MockServer::start().await;
-    let (asked, older_asked) = oneshot::channel();
-    let asked = Mutex::new(Some(asked));
+    let older_asked = Arc::new(Notify::new());
+    let asked = older_asked.clone();
     let (release, released) = mpsc::channel::<()>();
     let released = Mutex::new(released);
     let older_answer = ResponseTemplate::new(200)
         .set_body_json(json!({ "chunk": [f.member(alice_id).into_raw::<RoomMemberEvent>()] }));
     Mock::given(method("GET"))
         .respond_with(move |_: &Request| {
-            asked.lock().unwrap().take().unwrap().send(()).unwrap();
+            asked.notify_one();
             let _ = released.lock().unwrap().recv();
             older_answer.clone()
         })
@@ -844,7 +844,7 @@ async fn test_message_after_invite_does_not_rely_on_older_members_request() {
         let room = room.clone();
         async move { room.sync_members().await }
     });
-    older_asked.await.unwrap();
+    older_asked.notified().await;
 
     room.invite_user_by_id(bob_id).await.unwrap();
 
