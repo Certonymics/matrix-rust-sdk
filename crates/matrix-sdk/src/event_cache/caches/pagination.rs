@@ -28,7 +28,8 @@ use matrix_sdk_base::{
 use matrix_sdk_common::executor::spawn;
 use tracing::{debug, instrument, trace, warn};
 
-use super::super::Result;
+use super::super::{EventCacheError, Result};
+use crate::error::RetryKind;
 
 /// Type to run paginations.
 #[derive(Clone, Debug)]
@@ -286,36 +287,33 @@ where
         batch_size: u16,
         prev_token: Option<String>,
     ) -> Result<Option<BackPaginationOutcome>> {
-        let fetched = match self
-            .cache
-            .paginate_backwards_with_network(batch_size, &prev_token)
-            .await
+        let fetched = self.cache.paginate_backwards_with_network(batch_size, &prev_token).await;
+        if let Err(error) = &fetched
+            && is_recoverable(error)
         {
-            Ok(fetched) => fetched,
-            Err(error) => {
-                // A limited sync puts a gap in front of events the store may already hold
-                // behind it, and offline nothing can fill it: page the stored events behind
-                // the gap, which stays for a later pagination to fill.
-                let Some((events, timeline_event_diffs)) =
-                    self.cache.load_stored_events_behind_gap().await?
-                else {
-                    return Err(error);
-                };
-                warn!(
-                    "back-pagination failed at a gap, paging the stored events behind it: {error}"
-                );
-                return Ok(Some(
-                    self.cache
-                        .conclude_backwards_pagination_from_disk(
-                            events,
-                            timeline_event_diffs,
-                            false,
-                        )
-                        .await,
-                ));
+            // A limited sync puts a gap in front of events the store may already hold
+            // behind it, and offline nothing can fill it: page the stored events behind
+            // the gap, which stays for a later pagination to fill.
+            match self.cache.load_stored_events_behind_gap().await {
+                Ok(Some((events, timeline_event_diffs))) => {
+                    warn!(
+                        "back-pagination failed at a gap, paging the stored events behind it: {error}"
+                    );
+                    return Ok(Some(
+                        self.cache
+                            .conclude_backwards_pagination_from_disk(
+                                events,
+                                timeline_event_diffs,
+                                false,
+                            )
+                            .await,
+                    ));
+                }
+                Ok(None) => {}
+                Err(stored) => warn!("could not read the stored events behind a gap: {stored}"),
             }
-        };
-        let Some((events, new_token)) = fetched else {
+        }
+        let Some((events, new_token)) = fetched? else {
             // Return an empty default response.
             return Ok(Some(BackPaginationOutcome {
                 reached_start: false,
@@ -366,6 +364,14 @@ pub(in super::super) enum SharedPaginationStatus {
     Paginating { shared_task: SharedPaginationTask },
 }
 
+/// Whether a failed request may succeed later, as the send queue judges it: the
+/// server was unreachable or answered with a transient error.
+fn is_recoverable(error: &EventCacheError) -> bool {
+    matches!(error, EventCacheError::PaginationError(error)
+        if matches!(error.as_ref(), crate::Error::Http(http)
+            if matches!(http.retry_kind(), RetryKind::Transient { .. } | RetryKind::NetworkFailure)))
+}
+
 /// A chunk of events loaded from the store, with the diffs that put them in
 /// memory.
 pub(in super::super) type StoredEvents = (Vec<Event>, Vec<VectorDiff<Event>>);
@@ -394,7 +400,9 @@ pub(in super::super) trait PaginatedCache {
     /// holds no events before it.
     fn load_stored_events_behind_gap(
         &self,
-    ) -> impl Future<Output = Result<Option<StoredEvents>>> + SendOutsideWasm;
+    ) -> impl Future<Output = Result<Option<StoredEvents>>> + SendOutsideWasm {
+        async { Ok(None) }
+    }
 
     fn conclude_backwards_pagination_from_disk(
         &self,

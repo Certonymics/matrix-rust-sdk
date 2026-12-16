@@ -35,7 +35,9 @@ use ruma::{
     room_version_rules::RedactionRules,
     user_id,
 };
+use serde_json::json;
 use tokio::{spawn, sync::broadcast, task::yield_now, time::sleep};
+use wiremock::ResponseTemplate;
 
 mod read_receipts;
 mod threads;
@@ -2068,46 +2070,42 @@ async fn test_back_pagination_pages_the_stored_events_behind_a_gap_it_cannot_fil
     let event = |id: String| {
         event_factory.text_msg("foo").event_id(&EventId::parse(id).unwrap()).into_event()
     };
+    let items = |chunk: u64, prefix: &str, count: usize| {
+        [
+            Update::NewItemsChunk {
+                previous: chunk.checked_sub(1).map(ChunkIdentifier::new),
+                new: ChunkIdentifier::new(chunk),
+                next: None,
+            },
+            Update::PushItems {
+                at: Position::new(ChunkIdentifier::new(chunk), 0),
+                items: (0..count).map(|nth| event(format!("${prefix}_{nth}"))).collect(),
+            },
+        ]
+    };
+    let gap = |chunk: u64, token: &str| Update::NewGapChunk {
+        previous: Some(ChunkIdentifier::new(chunk - 1)),
+        new: ChunkIdentifier::new(chunk),
+        next: None,
+        gap: Gap { token: token.to_owned() },
+    };
 
     let mock_server = MatrixMockServer::new().await;
     let client = mock_server.client_builder().build().await;
 
-    // The store holds, from oldest to newest: 6 events, a gap, 5 events. A
-    // limited sync leaves this behind, though the gap may hide no event.
+    // From oldest to newest: 2 events, a gap, 3 events, a gap, 2 events. A
+    // limited sync leaves such gaps, though they may hide no event.
     {
         let event_cache_store = client.event_cache_store().lock().await.unwrap();
+        let mut updates = items(0, "ev0", 2).to_vec();
+        updates.push(gap(1, "fondue"));
+        updates.extend(items(2, "ev2", 3));
+        updates.push(gap(3, "raclette"));
+        updates.extend(items(4, "ev4", 2));
         event_cache_store
             .as_clean()
             .unwrap()
-            .handle_linked_chunk_updates(
-                LinkedChunkId::Room(room_id),
-                vec![
-                    Update::NewItemsChunk {
-                        previous: None,
-                        new: ChunkIdentifier::new(0),
-                        next: None,
-                    },
-                    Update::PushItems {
-                        at: Position::new(ChunkIdentifier::new(0), 0),
-                        items: (0..6).map(|nth| event(format!("$ev0_{nth}"))).collect(),
-                    },
-                    Update::NewGapChunk {
-                        previous: Some(ChunkIdentifier::new(0)),
-                        new: ChunkIdentifier::new(1),
-                        next: None,
-                        gap: Gap { token: "raclette".to_owned() },
-                    },
-                    Update::NewItemsChunk {
-                        previous: Some(ChunkIdentifier::new(1)),
-                        new: ChunkIdentifier::new(2),
-                        next: None,
-                    },
-                    Update::PushItems {
-                        at: Position::new(ChunkIdentifier::new(2), 0),
-                        items: (0..5).map(|nth| event(format!("$ev2_{nth}"))).collect(),
-                    },
-                ],
-            )
+            .handle_linked_chunk_updates(LinkedChunkId::Room(room_id), updates)
             .await
             .unwrap();
     }
@@ -2118,33 +2116,56 @@ async fn test_back_pagination_pages_the_stored_events_behind_a_gap_it_cannot_fil
     let room = mock_server.sync_joined_room(&client, room_id).await;
     let (room_event_cache, _room_event_cache_drop_handle) = room.event_cache().await.unwrap();
     let (initial_events, mut updates_stream) = room_event_cache.subscribe().await.unwrap();
-    assert_eq!(initial_events.len(), 5);
+    assert_eq!(initial_events.len(), 2);
 
-    // The server cannot fill the gap: the stored events behind it come back,
-    // and the gap stays.
+    let paged = |outcome: BackPaginationOutcome| -> Vec<String> {
+        outcome.events.iter().map(|event| event.event_id().unwrap().to_string()).collect()
+    };
+
+    // A server that refuses the request is answered as before.
     {
-        let _network_pagination = mock_server
+        let _forbidden = mock_server
+            .mock_room_messages()
+            .match_from("raclette")
+            .respond_with(ResponseTemplate::new(403).set_body_json(
+                json!({ "errcode": "M_FORBIDDEN", "error": "You don't have permission" }),
+            ))
+            .expect(1)
+            .mount_as_scoped()
+            .await;
+
+        assert_matches!(
+            room_event_cache.pagination().run_backwards_once(20).await,
+            Err(EventCacheError::PaginationError(_))
+        );
+    }
+
+    // A server that cannot fill the gaps: the stored events behind each come
+    // back, and the gaps stay.
+    {
+        let _unavailable = mock_server
             .mock_room_messages()
             .match_from("raclette")
             .error500()
-            .expect(2)
+            .expect(3)
             .mount_as_scoped()
             .await;
 
         let outcome = room_event_cache.pagination().run_backwards_once(20).await.unwrap();
-        let ids: Vec<_> =
-            outcome.events.iter().map(|event| event.event_id().unwrap().to_string()).collect();
-        assert_eq!(ids, ["$ev0_5", "$ev0_4", "$ev0_3", "$ev0_2", "$ev0_1", "$ev0_0"]);
         assert!(outcome.reached_start.not());
-
+        assert_eq!(paged(outcome), ["$ev2_2", "$ev2_1", "$ev2_0"]);
         assert_let_timeout!(
             Ok(RoomEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs { diffs, .. })) =
                 updates_stream.recv()
         );
-        assert_eq!(diffs.len(), 6);
+        assert_eq!(diffs.len(), 3);
         assert_matches!(&diffs[0], VectorDiff::Insert { index: 0, value: event } => {
-            assert_event_id!(event, "$ev0_0");
+            assert_event_id!(event, "$ev2_0");
         });
+
+        // Behind the gap in front of those, the next stored events.
+        let outcome = room_event_cache.pagination().run_backwards_once(20).await.unwrap();
+        assert_eq!(paged(outcome), ["$ev0_1", "$ev0_0"]);
 
         // Nothing is stored behind those: the failure is the answer.
         assert_matches!(
@@ -2153,17 +2174,19 @@ async fn test_back_pagination_pages_the_stored_events_behind_a_gap_it_cannot_fil
         );
     }
 
-    // Once the server answers, the gap is filled in its place.
-    mock_server
-        .mock_room_messages()
-        .match_from("raclette")
-        .ok(RoomMessagesResponseTemplate::default()
-            .events(vec![event_factory.text_msg("foo").event_id(event_id!("$ev1_0"))]))
-        .mock_once()
-        .mount()
-        .await;
-
-    room_event_cache.pagination().run_backwards_once(20).await.unwrap();
+    // Once the server answers, each gap is filled in its place.
+    for (token, filler) in [("raclette", "$ev3"), ("fondue", "$ev1")] {
+        mock_server
+            .mock_room_messages()
+            .match_from(token)
+            .ok(RoomMessagesResponseTemplate::default().events(vec![
+                event_factory.text_msg("foo").event_id(&EventId::parse(filler).unwrap()),
+            ]))
+            .mock_once()
+            .mount()
+            .await;
+        room_event_cache.pagination().run_backwards_once(20).await.unwrap();
+    }
 
     let ids: Vec<_> = room_event_cache
         .events()
@@ -2174,10 +2197,7 @@ async fn test_back_pagination_pages_the_stored_events_behind_a_gap_it_cannot_fil
         .collect();
     assert_eq!(
         ids,
-        [
-            "$ev0_0", "$ev0_1", "$ev0_2", "$ev0_3", "$ev0_4", "$ev0_5", "$ev1_0", "$ev2_0",
-            "$ev2_1", "$ev2_2", "$ev2_3", "$ev2_4",
-        ]
+        ["$ev0_0", "$ev0_1", "$ev1", "$ev2_0", "$ev2_1", "$ev2_2", "$ev3", "$ev4_0", "$ev4_1"]
     );
 }
 

@@ -331,7 +331,9 @@ impl PaginatedCache for Arc<RoomEventCacheInner> {
             // The chunk comes from the store, which needs no update for it.
             let _ = state.room_linked_chunk_mut().store_updates().take();
 
-            if let ChunkContent::Items(events) = content {
+            if let ChunkContent::Items(events) = content
+                && !events.is_empty()
+            {
                 trace!("reloaded chunk from disk behind a gap ({} items)", events.len());
                 let timeline_event_diffs = state.room_linked_chunk_mut().updates_as_vector_diffs();
                 return Ok(Some((events, timeline_event_diffs)));

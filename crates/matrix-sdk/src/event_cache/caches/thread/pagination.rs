@@ -31,7 +31,7 @@ use super::{
         },
         pagination::{
             BackPaginationOutcome, LoadMoreEventsBackwardsOutcome, PaginatedCache, Pagination,
-            SharedPaginationStatus, StoredEvents,
+            SharedPaginationStatus,
         },
         room::RoomEventCacheGenericUpdate,
     },
@@ -252,10 +252,6 @@ impl PaginatedCache for ThreadEventCacheWrapper {
             .map_err(|err| EventCacheError::PaginationError(Arc::new(err)))?;
 
         Ok(Some((response.chunk, response.next_batch_token)))
-    }
-
-    async fn load_stored_events_behind_gap(&self) -> Result<Option<StoredEvents>> {
-        Ok(None)
     }
 
     async fn conclude_backwards_pagination_from_disk(
