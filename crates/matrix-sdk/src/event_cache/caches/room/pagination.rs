@@ -45,6 +45,7 @@ use super::{
         TimelineVectorDiffs,
         pagination::{
             BackPaginationOutcome, LoadMoreEventsBackwardsOutcome, PaginatedCache, Pagination,
+            StoredEvents,
         },
     },
     RoomEventCacheInner, RoomEventCacheUpdate,
@@ -301,6 +302,41 @@ impl PaginatedCache for Arc<RoomEventCacheInner> {
             .map_err(|err| EventCacheError::PaginationError(Arc::new(err)))?;
 
         Ok(Some((response.chunk, response.end)))
+    }
+
+    async fn load_stored_events_behind_gap(&self) -> Result<Option<StoredEvents>> {
+        let mut state = self.state.write().await?;
+        let room_id = state.state.room_id.clone();
+        let linked_chunk_id = LinkedChunkId::Room(&room_id);
+
+        loop {
+            let first_chunk = state.room_linked_chunk().first_chunk().identifier();
+            let Some(chunk) = state.store.load_previous_chunk(linked_chunk_id, first_chunk).await?
+            else {
+                return Ok(None);
+            };
+            let content = chunk.content.clone();
+
+            if let Err(err) = state.room_linked_chunk_mut().insert_new_chunk_as_first(chunk) {
+                error!("error when inserting the previous chunk into its linked chunk: {err}");
+
+                state
+                    .store
+                    .handle_linked_chunk_updates(linked_chunk_id, vec![Update::Clear])
+                    .await?;
+
+                return Err(err.into());
+            }
+
+            // The chunk comes from the store, which needs no update for it.
+            let _ = state.room_linked_chunk_mut().store_updates().take();
+
+            if let ChunkContent::Items(events) = content {
+                trace!("reloaded chunk from disk behind a gap ({} items)", events.len());
+                let timeline_event_diffs = state.room_linked_chunk_mut().updates_as_vector_diffs();
+                return Ok(Some((events, timeline_event_diffs)));
+            }
+        }
     }
 
     async fn conclude_backwards_pagination_from_disk(

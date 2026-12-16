@@ -2062,6 +2062,126 @@ async fn test_lazy_loading() {
 }
 
 #[async_test]
+async fn test_back_pagination_pages_the_stored_events_behind_a_gap_it_cannot_fill() {
+    let room_id = room_id!("!foo:bar.baz");
+    let event_factory = EventFactory::new().room(room_id).sender(&ALICE);
+    let event = |id: String| {
+        event_factory.text_msg("foo").event_id(&EventId::parse(id).unwrap()).into_event()
+    };
+
+    let mock_server = MatrixMockServer::new().await;
+    let client = mock_server.client_builder().build().await;
+
+    // The store holds, from oldest to newest: 6 events, a gap, 5 events. A
+    // limited sync leaves this behind, though the gap may hide no event.
+    {
+        let event_cache_store = client.event_cache_store().lock().await.unwrap();
+        event_cache_store
+            .as_clean()
+            .unwrap()
+            .handle_linked_chunk_updates(
+                LinkedChunkId::Room(room_id),
+                vec![
+                    Update::NewItemsChunk {
+                        previous: None,
+                        new: ChunkIdentifier::new(0),
+                        next: None,
+                    },
+                    Update::PushItems {
+                        at: Position::new(ChunkIdentifier::new(0), 0),
+                        items: (0..6).map(|nth| event(format!("$ev0_{nth}"))).collect(),
+                    },
+                    Update::NewGapChunk {
+                        previous: Some(ChunkIdentifier::new(0)),
+                        new: ChunkIdentifier::new(1),
+                        next: None,
+                        gap: Gap { token: "raclette".to_owned() },
+                    },
+                    Update::NewItemsChunk {
+                        previous: Some(ChunkIdentifier::new(1)),
+                        new: ChunkIdentifier::new(2),
+                        next: None,
+                    },
+                    Update::PushItems {
+                        at: Position::new(ChunkIdentifier::new(2), 0),
+                        items: (0..5).map(|nth| event(format!("$ev2_{nth}"))).collect(),
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+    }
+
+    let event_cache = client.event_cache();
+    event_cache.subscribe().unwrap();
+
+    let room = mock_server.sync_joined_room(&client, room_id).await;
+    let (room_event_cache, _room_event_cache_drop_handle) = room.event_cache().await.unwrap();
+    let (initial_events, mut updates_stream) = room_event_cache.subscribe().await.unwrap();
+    assert_eq!(initial_events.len(), 5);
+
+    // The server cannot fill the gap: the stored events behind it come back,
+    // and the gap stays.
+    {
+        let _network_pagination = mock_server
+            .mock_room_messages()
+            .match_from("raclette")
+            .error500()
+            .expect(2)
+            .mount_as_scoped()
+            .await;
+
+        let outcome = room_event_cache.pagination().run_backwards_once(20).await.unwrap();
+        let ids: Vec<_> =
+            outcome.events.iter().map(|event| event.event_id().unwrap().to_string()).collect();
+        assert_eq!(ids, ["$ev0_5", "$ev0_4", "$ev0_3", "$ev0_2", "$ev0_1", "$ev0_0"]);
+        assert!(outcome.reached_start.not());
+
+        assert_let_timeout!(
+            Ok(RoomEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs { diffs, .. })) =
+                updates_stream.recv()
+        );
+        assert_eq!(diffs.len(), 6);
+        assert_matches!(&diffs[0], VectorDiff::Insert { index: 0, value: event } => {
+            assert_event_id!(event, "$ev0_0");
+        });
+
+        // Nothing is stored behind those: the failure is the answer.
+        assert_matches!(
+            room_event_cache.pagination().run_backwards_once(20).await,
+            Err(EventCacheError::PaginationError(_))
+        );
+    }
+
+    // Once the server answers, the gap is filled in its place.
+    mock_server
+        .mock_room_messages()
+        .match_from("raclette")
+        .ok(RoomMessagesResponseTemplate::default()
+            .events(vec![event_factory.text_msg("foo").event_id(event_id!("$ev1_0"))]))
+        .mock_once()
+        .mount()
+        .await;
+
+    room_event_cache.pagination().run_backwards_once(20).await.unwrap();
+
+    let ids: Vec<_> = room_event_cache
+        .events()
+        .await
+        .unwrap()
+        .iter()
+        .map(|event| event.event_id().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "$ev0_0", "$ev0_1", "$ev0_2", "$ev0_3", "$ev0_4", "$ev0_5", "$ev1_0", "$ev2_0",
+            "$ev2_1", "$ev2_2", "$ev2_3", "$ev2_4",
+        ]
+    );
+}
+
+#[async_test]
 async fn test_deduplication() {
     let room_id = room_id!("!foo:bar.baz");
     let event_factory = EventFactory::new().room(room_id).sender(&ALICE);
