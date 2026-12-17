@@ -64,12 +64,18 @@
 //! [spawn_blocking]: https://github.com/deadpool-rs/deadpool/blob/d6f7d58756f0cc7bdd1f3d54d820c1332d67e4d5/crates/deadpool-sync/src/lib.rs#L113-L131
 //! [WAL]: https://www.sqlite.org/wal.html
 
-use std::{convert::Infallible, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    convert::Infallible,
+    ops::{Deref, DerefMut},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 
 pub use deadpool::managed::reexports::*;
 use deadpool::managed::{self, Metrics, PoolConfig, RecycleError};
 use deadpool_sync::SyncWrapper;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 use tracing::{info, warn};
 
 /// The default runtime used by `matrix-sdk-sqlite` for `deadpool`.
@@ -91,23 +97,77 @@ pub type Connection = Object;
 #[derive(Debug)]
 pub struct Manager {
     pub(crate) database_path: PathBuf,
+    /// How many connections hold the database file, see [`FileHold`].
+    file_holds: watch::Sender<usize>,
 }
 
 impl Manager {
     /// Creates a new [`Manager`] for a database.
     #[must_use]
     pub fn new(database_path: PathBuf) -> Self {
-        Self { database_path }
+        Self { database_path, file_holds: watch::Sender::new(0) }
+    }
+}
+
+/// Counts one connection from before its file is opened until after it is
+/// closed.
+///
+/// The pool's own `size` cannot tell whether the file is free: it counts a
+/// connection only once it is open, and no longer counts it once it is
+/// released. The opening, the queries and the closing run on blocking threads,
+/// and carry on there when the future that asked for them is dropped.
+#[derive(Debug)]
+struct FileHold(watch::Sender<usize>);
+
+impl FileHold {
+    fn new(file_holds: &watch::Sender<usize>) -> Self {
+        file_holds.send_modify(|count| *count += 1);
+        Self(file_holds.clone())
+    }
+}
+
+impl Drop for FileHold {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count -= 1);
+    }
+}
+
+/// An SQLite connection that the [`Manager`] counts until its file is closed.
+#[derive(Debug)]
+pub struct CountedConnection {
+    // Fields drop in order: the file closes before the count goes down.
+    connection: rusqlite::Connection,
+    _file_hold: FileHold,
+}
+
+impl Deref for CountedConnection {
+    type Target = rusqlite::Connection;
+
+    fn deref(&self) -> &Self::Target {
+        &self.connection
+    }
+}
+
+impl DerefMut for CountedConnection {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.connection
     }
 }
 
 impl managed::Manager for Manager {
-    type Type = SyncWrapper<rusqlite::Connection>;
+    type Type = SyncWrapper<CountedConnection>;
     type Error = rusqlite::Error;
 
     async fn create(&self) -> Result<Self::Type, Self::Error> {
         let path = self.database_path.clone();
-        SyncWrapper::new(RUNTIME, move || rusqlite::Connection::open(path)).await
+        let file_hold = FileHold::new(&self.file_holds);
+        SyncWrapper::new(RUNTIME, move || {
+            Ok(CountedConnection {
+                connection: rusqlite::Connection::open(path)?,
+                _file_hold: file_hold,
+            })
+        })
+        .await
     }
 
     async fn recycle(
@@ -213,23 +273,33 @@ pub(crate) async fn close_connections(connections: &Mutex<Option<SqliteConnectio
         "{label} pause: write connection released"
     );
 
-    // Wait for any in-flight read connections to drain.
-    // The write connection has already been released above, so
-    // pool.status().size == 0 now correctly means every connection is gone
-    // and no SQLite file locks are held.
+    // Wait for any in-flight read connections to drain. A reader that is still
+    // opening its connection is not in `size` yet, only in `waiting`.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while pool.status().size > 0 {
+    loop {
+        let status = pool.status();
+        if status.size == 0 && status.waiting == 0 {
+            break;
+        }
         if tokio::time::Instant::now() >= deadline {
-            let status = pool.status();
             warn!(
                 size = status.size,
                 max_size = status.max_size,
                 available = status.available,
+                waiting = status.waiting,
                 "Timed out waiting for SQLite pool connections to drain"
             );
-            break;
+            return;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // No connection can be opened any more. Wait for the files of those the pool
+    // has let go of to close, so that no SQLite file locks are held and nothing
+    // touches the database's folder after this returns.
+    let mut file_holds = pool.manager().file_holds.subscribe();
+    if tokio::time::timeout_at(deadline, file_holds.wait_for(|count| *count == 0)).await.is_err() {
+        warn!("Timed out waiting for SQLite connections to close their files");
     }
 }
 
@@ -265,4 +335,106 @@ pub(crate) async fn reopen_connections(
     *guard = Some(SqliteConnections { pool, write_connection: Arc::new(Mutex::new(write_conn)) });
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{future::Future, path::Path, sync::mpsc};
+
+    use tempfile::tempdir;
+    use tokio::time::timeout;
+
+    use super::*;
+
+    /// Runs `test` with one blocking thread, so a test that occupies it knows
+    /// that nothing queued after it has run, and with a paused clock, which
+    /// moves only once everything waits: a timeout then means that the future
+    /// would wait for ever.
+    fn run(test: impl Future<Output = ()>) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(test);
+    }
+
+    async fn open(folder: &Path) -> (Pool, Mutex<Option<SqliteConnections>>) {
+        let pool = Pool::builder(Manager::new(folder.join("db.sqlite3"))).build().unwrap();
+        let write_connection = pool.get().await.unwrap();
+        write_connection
+            .interact(|connection| {
+                connection.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE t (id);")
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let connections = SqliteConnections {
+            pool: pool.clone(),
+            write_connection: Arc::new(Mutex::new(write_connection)),
+        };
+        (pool, Mutex::new(Some(connections)))
+    }
+
+    #[test]
+    fn test_close_waits_for_a_reader_that_is_opening_its_connection() {
+        run(async {
+            let folder = tempdir().unwrap();
+            let (pool, connections) = open(folder.path()).await;
+
+            let (release, released) = mpsc::channel::<()>();
+            let occupied = tokio::task::spawn_blocking(move || released.recv());
+            let mut reader = Box::pin(pool.get());
+            // Polls the reader once.
+            tokio::select! {
+                biased;
+                _ = &mut reader => panic!("the only blocking thread is occupied"),
+                _ = std::future::ready(()) => {}
+            }
+            assert_eq!(pool.status().size, 1, "only the write connection is counted");
+            release.send(()).unwrap();
+            occupied.await.unwrap().unwrap();
+
+            let mut close = Box::pin(close_connections(&connections, "test"));
+            assert!(
+                timeout(Duration::from_secs(1), &mut close).await.is_err(),
+                "the store closed under a reader that was opening its connection"
+            );
+
+            let connection = reader.await.unwrap();
+            connection
+                .interact(|connection| {
+                    connection.query_row("SELECT count(*) FROM t", [], |row| row.get::<_, i64>(0))
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            drop(connection);
+            close.await;
+            std::fs::remove_dir_all(folder.path()).unwrap();
+        });
+    }
+
+    #[test]
+    fn test_close_waits_for_a_file_the_pool_no_longer_counts() {
+        run(async {
+            let folder = tempdir().unwrap();
+            let (pool, connections) = open(folder.path()).await;
+
+            // What a dropped connection is until a blocking thread has closed
+            // it, and a connection whose query was cancelled until it ends.
+            let connection = Connection::take(pool.get().await.unwrap());
+            assert_eq!(pool.status().size, 1, "only the write connection is counted");
+
+            let mut close = Box::pin(close_connections(&connections, "test"));
+            assert!(
+                timeout(Duration::from_secs(1), &mut close).await.is_err(),
+                "the store closed while a connection held its file"
+            );
+
+            drop(connection);
+            close.await;
+        });
+    }
 }
