@@ -63,7 +63,7 @@ matrix-sdk-test.workspace = true
 matrix-sdk-test-utils.workspace = true
 similar-asserts.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }
 
 [lints]
 workspace = true
