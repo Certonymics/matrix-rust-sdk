@@ -51,7 +51,7 @@ use ruma::{
     room_version_rules::RedactionRules,
 };
 use tokio::{
-    sync::{Mutex, MutexGuard},
+    sync::{Mutex, MutexGuard, RwLock},
     task::spawn_blocking,
 };
 use tracing::{debug, warn};
@@ -79,20 +79,25 @@ pub enum SearchIndexStoreKind {
 /// Object that handles inteeraction with [`RoomIndex`]'s for search
 #[derive(Clone, Debug)]
 pub struct SearchIndex {
-    /// HashMap that links each joined room to its RoomIndex
-    room_indexes: Arc<Mutex<HashMap<OwnedRoomId, RoomIndex>>>,
+    /// HashMap that links each joined room to its RoomIndex; `None` once the
+    /// index is closed.
+    room_indexes: Arc<Mutex<Option<HashMap<OwnedRoomId, RoomIndex>>>>,
 
     /// Base directory that stores the directories for each RoomIndex
     search_index_store_kind: SearchIndexStoreKind,
+
+    /// Read-locked while indexes are opened without `room_indexes`' lock, so
+    /// that [`SearchIndex::close`] can wait for them.
+    opening: Arc<RwLock<()>>,
 }
 
 impl SearchIndex {
     /// Create a new [`SearchIndex`]
     pub fn new(
-        room_indexes: Arc<Mutex<HashMap<OwnedRoomId, RoomIndex>>>,
+        room_indexes: Arc<Mutex<Option<HashMap<OwnedRoomId, RoomIndex>>>>,
         search_index_store_kind: SearchIndexStoreKind,
     ) -> Self {
-        Self { room_indexes, search_index_store_kind }
+        Self { room_indexes, search_index_store_kind, opening: Default::default() }
     }
 
     /// The directory the room indexes are stored in, if they are stored on
@@ -129,7 +134,9 @@ impl SearchIndex {
         let mut room_indexes = self.room_indexes.lock().await;
 
         // Drop the open indexes, so their files are closed before deletion.
-        room_indexes.clear();
+        if let Some(room_indexes) = room_indexes.as_mut() {
+            room_indexes.clear();
+        }
 
         let Some(directory) = self.directory() else { return Ok(()) };
 
@@ -167,21 +174,28 @@ impl SearchIndex {
     /// yet, concurrently and without holding the lock, instead of one by one
     /// when they are first searched.
     pub(crate) async fn open_indexes(&self, room_ids: impl Iterator<Item = OwnedRoomId>) {
+        // Taken before the index is seen to be open, so that `close` waits for
+        // what is opened here.
+        let opening = self.opening.clone().read_owned().await;
+
         let to_open: Vec<_> = {
             let guard = self.lock().await;
+            let Some(index_map) = guard.index_map.as_ref() else { return };
             room_ids
-                .filter(|room_id| {
-                    !guard.index_map.contains_key(room_id) && guard.has_index(room_id)
-                })
+                .filter(|room_id| !index_map.contains_key(room_id) && guard.has_index(room_id))
                 .collect()
         };
 
+        // The blocking tasks run to their end even when this future is dropped.
+        let opening = Arc::new(opening);
         let concurrency = available_parallelism().map_or(1, NonZeroUsize::get);
 
         let mut opened = stream::iter(to_open)
             .map(|room_id| {
                 let store_kind = self.search_index_store_kind.clone();
+                let opening = opening.clone();
                 spawn_blocking(move || {
+                    let _opening = opening;
                     let index = create_index(&store_kind, &room_id)
                         .and_then(|index| index.warm_up().map(|()| index));
                     (room_id, index)
@@ -193,7 +207,9 @@ impl SearchIndex {
             match task.expect("Task join error") {
                 // Keep the index opened meanwhile by the indexer, if any.
                 (room_id, Ok(index)) => {
-                    self.room_indexes.lock().await.entry(room_id).or_insert(index);
+                    if let Some(index_map) = self.room_indexes.lock().await.as_mut() {
+                        index_map.entry(room_id).or_insert(index);
+                    }
                 }
                 // The search will try again and report the error.
                 (room_id, Err(err)) => warn!(%room_id, "Failed to open the search index: {err}"),
@@ -217,13 +233,40 @@ impl SearchIndex {
         let operations = parse_timeline_events(events, room_cache, redaction_rules).await;
         self.lock().await.bulk_execute(operations, room_id)
     }
+
+    /// Record that the events saved in the event cache store are indexed, see
+    /// [`REINDEX_MARKER`].
+    pub(crate) async fn mark_as_reindexed(&self) -> std::io::Result<()> {
+        let room_indexes = self.room_indexes.lock().await;
+
+        if room_indexes.is_some()
+            && let Some(directory) = self.directory()
+        {
+            std::fs::create_dir_all(directory)?;
+            std::fs::write(directory.join(REINDEX_MARKER), b"")?;
+        }
+
+        Ok(())
+    }
+
+    /// Close this [`SearchIndex`] for good: waits for the operations in
+    /// progress, and every later one fails with [`IndexError::Closed`].
+    ///
+    /// The event cache's tasks index what they receive for as long as the
+    /// [`Client`](crate::Client) lives, and an index missing on disk is created
+    /// again. Call this before deleting the index's directory.
+    pub async fn close(&self) {
+        self.room_indexes.lock().await.take();
+        // An index being opened is not under the lock above.
+        let _ = self.opening.write().await;
+    }
 }
 
 /// Object that represents an acquired [`SearchIndex`].
 #[derive(Debug)]
 pub struct SearchIndexGuard<'a> {
-    /// Guard around the [`RoomIndex`] map
-    index_map: MutexGuard<'a, HashMap<OwnedRoomId, RoomIndex>>,
+    /// Guard around the [`RoomIndex`] map; `None` once the index is closed.
+    index_map: MutexGuard<'a, Option<HashMap<OwnedRoomId, RoomIndex>>>,
 
     /// Base directory that stores the directories for each RoomIndex
     search_index_store_kind: &'a SearchIndexStoreKind,
@@ -246,6 +289,18 @@ fn create_index(
 }
 
 impl SearchIndexGuard<'_> {
+    /// The [`RoomIndex`] of the given room, created if there is none yet.
+    fn room_index(&mut self, room_id: &RoomId) -> Result<&mut RoomIndex, IndexError> {
+        let index_map = self.index_map.as_mut().ok_or(IndexError::Closed)?;
+
+        if !index_map.contains_key(room_id) {
+            let index = create_index(self.search_index_store_kind, room_id)?;
+            index_map.insert(room_id.to_owned(), index);
+        }
+
+        Ok(index_map.get_mut(room_id).expect("index should exist"))
+    }
+
     /// Handle a [`RoomIndexOperation`] in the [`RoomIndex`] of a given
     /// [`RoomId`]
     ///
@@ -258,19 +313,12 @@ impl SearchIndexGuard<'_> {
         operation: RoomIndexOperation,
         room_id: &RoomId,
     ) -> Result<(), IndexError> {
-        if !self.index_map.contains_key(room_id) {
-            let index = create_index(self.search_index_store_kind, room_id)?;
-            self.index_map.insert(room_id.to_owned(), index);
-        }
-
-        let index = self.index_map.get_mut(room_id).expect("index should exist");
-
-        index.execute(operation)
+        self.room_index(room_id)?.execute(operation)
     }
 
     /// Whether a [`RoomIndex`] exists for this room, in memory or on disk.
     fn has_index(&self, room_id: &RoomId) -> bool {
-        self.index_map.contains_key(room_id)
+        self.index_map.as_ref().is_some_and(|map| map.contains_key(room_id))
             || match self.search_index_store_kind {
                 SearchIndexStoreKind::UnencryptedDirectory(path)
                 | SearchIndexStoreKind::EncryptedDirectory(path, _) => {
@@ -295,14 +343,7 @@ impl SearchIndexGuard<'_> {
             return Ok(());
         }
 
-        if !self.index_map.contains_key(room_id) {
-            let index = create_index(self.search_index_store_kind, room_id)?;
-            self.index_map.insert(room_id.to_owned(), index);
-        }
-
-        let index = self.index_map.get_mut(room_id).expect("index should exist");
-
-        index.bulk_execute(operations)
+        self.room_index(room_id)?.bulk_execute(operations)
     }
 
     /// Search a [`Room`]'s index for the query and return at most
@@ -316,18 +357,11 @@ impl SearchIndexGuard<'_> {
     ) -> Result<SearchResult, IndexError> {
         // Nothing was ever indexed for this room: don't create an index (which
         // is costly) only to find it empty.
-        if !self.has_index(room_id) {
+        if self.index_map.is_some() && !self.has_index(room_id) {
             return Ok(SearchResult { total_count: 0, events: Vec::new() });
         }
 
-        if !self.index_map.contains_key(room_id) {
-            let index = create_index(self.search_index_store_kind, room_id)?;
-            self.index_map.insert(room_id.to_owned(), index);
-        }
-
-        let index = self.index_map.get_mut(room_id).expect("index should exist");
-
-        index.search(query, max_number_of_results, pagination_offset)
+        self.room_index(room_id)?.search(query, max_number_of_results, pagination_offset)
     }
 
     /// Given a [`TimelineEvent`] this function will derive a
@@ -667,7 +701,52 @@ mod tests {
         event_id, events::room::message::RoomMessageEventContentWithoutRelation, room_id, user_id,
     };
 
+    use super::*;
     use crate::test_utils::mocks::MatrixMockServer;
+
+    // A closed account's folder is deleted, and an index write that was still
+    // going, or one that came later, made its files again.
+    #[cfg(feature = "experimental-search")]
+    #[async_test]
+    async fn test_close_waits_for_a_write_and_refuses_later_ones() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("search-index");
+        let index = SearchIndex::new(
+            Arc::new(Mutex::new(Some(HashMap::new()))),
+            SearchIndexStoreKind::EncryptedDirectory(path.clone(), "key".to_owned()),
+        );
+        let room_id = room_id!("!room_id:localhost");
+        let write = || vec![RoomIndexOperation::Remove(event_id!("$event_id").to_owned())];
+
+        let mut writing = index.lock().await;
+        let mut close = Box::pin(index.close());
+        assert!(futures_util::poll!(&mut close).is_pending(), "closed under a write");
+        writing.bulk_execute(write(), room_id).unwrap();
+        drop(writing);
+        close.await;
+
+        std::fs::remove_dir_all(&path).unwrap();
+        let mut later = index.lock().await;
+        assert!(matches!(later.bulk_execute(write(), room_id), Err(IndexError::Closed)));
+        assert!(matches!(later.search("word", 1, None, room_id), Err(IndexError::Closed)));
+        assert!(!path.exists());
+    }
+
+    #[cfg(feature = "experimental-search")]
+    #[async_test]
+    async fn test_close_waits_for_an_index_being_opened() {
+        let folder = tempfile::tempdir().unwrap();
+        let index = SearchIndex::new(
+            Arc::new(Mutex::new(Some(HashMap::new()))),
+            SearchIndexStoreKind::UnencryptedDirectory(folder.path().to_owned()),
+        );
+
+        let opening = index.opening.clone().read_owned().await;
+        let mut close = Box::pin(index.close());
+        assert!(futures_util::poll!(&mut close).is_pending(), "closed under an opening");
+        drop(opening);
+        close.await;
+    }
 
     #[cfg(feature = "experimental-search")]
     #[async_test]
@@ -719,7 +798,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let search_index = SearchIndex::new(
-            Default::default(),
+            Arc::new(Mutex::new(Some(HashMap::new()))),
             SearchIndexStoreKind::UnencryptedDirectory(dir.path().to_path_buf()),
         );
         let room_id = room_id!("!room_id:localhost");
@@ -783,7 +862,7 @@ mod tests {
 
         client.search_index().clear().await.unwrap();
 
-        assert!(client.search_index().lock().await.index_map.is_empty());
+        assert!(client.search_index().lock().await.index_map.as_ref().unwrap().is_empty());
         assert!(!room_index.exists());
         assert!(!dir.path().join(REINDEX_MARKER).exists());
         assert!(other_file.exists());

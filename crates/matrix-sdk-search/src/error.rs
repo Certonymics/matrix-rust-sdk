@@ -56,6 +56,10 @@ pub enum IndexError {
     /// IO error
     #[error(transparent)]
     IO(std::io::Error),
+
+    /// The search index was closed
+    #[error("The search index is closed")]
+    Closed,
 }
 
 impl From<tantivy::TantivyError> for IndexError {

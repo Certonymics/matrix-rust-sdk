@@ -233,10 +233,7 @@ impl EventCache {
         }
 
         // Only now, so an interrupted reindex starts over next time.
-        if let Some(dir) = dir
-            && let Err(err) = std::fs::create_dir_all(dir)
-                .and_then(|()| std::fs::write(dir.join(REINDEX_MARKER), b""))
-        {
+        if let Err(err) = client.search_index().mark_as_reindexed().await {
             warn!("couldn't write the reindex marker: {err}");
         }
 
