@@ -27,7 +27,8 @@ use matrix_sdk_base::{
 use matrix_sdk_common::executor::spawn;
 use tracing::{debug, instrument, trace, warn};
 
-use super::super::Result;
+use super::super::{EventCacheError, Result};
+use crate::error::RetryKind;
 
 /// Type to run paginations.
 #[derive(Clone, Debug)]
@@ -297,9 +298,31 @@ where
         batch_size: u16,
         prev_token: Option<String>,
     ) -> Result<Option<BackPaginationOutcome>> {
-        let Some((events, new_token)) =
-            self.cache.paginate_backwards_with_network(batch_size, &prev_token).await?
-        else {
+        let fetched = self.cache.paginate_backwards_with_network(batch_size, &prev_token).await;
+        if let Err(error) = &fetched
+            && is_recoverable(error)
+        {
+            // A limited sync puts a gap in front of events the store may
+            // already hold behind it, and offline nothing can fill it: page the
+            // stored events behind the gap, which stays for a later pagination
+            // to fill.
+            match self.cache.load_stored_events_behind_gap().await {
+                Ok(Some(events)) => {
+                    warn!(
+                        "back-pagination failed at a gap, \
+                         paging the stored events behind it: {error}"
+                    );
+                    return Ok(Some(BackPaginationOutcome {
+                        reached_start: false,
+                        events: events.into_iter().rev().collect(),
+                        from_network: false,
+                    }));
+                }
+                Ok(None) => {}
+                Err(stored) => warn!("could not read the stored events behind a gap: {stored}"),
+            }
+        }
+        let Some((events, new_token)) = fetched? else {
             // Return an empty default response.
             return Ok(Some(BackPaginationOutcome {
                 reached_start: false,
@@ -351,6 +374,14 @@ pub(in super::super) enum SharedPaginationStatus {
     Paginating { shared_task: SharedPaginationTask },
 }
 
+/// Whether a failed request may succeed later, as the send queue judges it: the
+/// server was unreachable or answered with a transient error.
+fn is_recoverable(error: &EventCacheError) -> bool {
+    matches!(error, EventCacheError::PaginationError(error)
+        if matches!(error.as_ref(), crate::Error::Http(http)
+            if matches!(http.retry_kind(), RetryKind::Transient { .. } | RetryKind::NetworkFailure)))
+}
+
 pub(in super::super) trait PaginatedCache {
     fn status(&self) -> &SharedObservable<SharedPaginationStatus>;
 
@@ -369,6 +400,15 @@ pub(in super::super) trait PaginatedCache {
         batch_size: u16,
         prev_token: &Option<String>,
     ) -> impl Future<Output = Result<Option<(Vec<Event>, Option<String>)>>> + SendOutsideWasm;
+
+    /// Loads into memory the stored chunks before the first in-memory one,
+    /// gaps included, up to the first chunk of events, and sends their diffs;
+    /// `None` when the store holds no events before it.
+    fn load_stored_events_behind_gap(
+        &self,
+    ) -> impl Future<Output = Result<Option<Vec<Event>>>> + SendOutsideWasm {
+        async { Ok(None) }
+    }
 
     fn conclude_backwards_pagination_from_network(
         &self,

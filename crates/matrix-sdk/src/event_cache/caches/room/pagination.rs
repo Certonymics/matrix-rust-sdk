@@ -337,6 +337,55 @@ impl PaginatedCache for Arc<RoomEventCacheInner> {
         Ok(Some((response.chunk, response.end)))
     }
 
+    async fn load_stored_events_behind_gap(&self) -> Result<Option<Vec<Event>>> {
+        let mut state = self.state.write().await?;
+        let linked_chunk_id = LinkedChunkId::Room(&self.room_id);
+
+        loop {
+            let first_chunk = state.room_linked_chunk().first_chunk().identifier();
+            let Some(chunk) = state.store.load_previous_chunk(linked_chunk_id, first_chunk).await?
+            else {
+                return Ok(None);
+            };
+            let content = chunk.content.clone();
+
+            if let Err(err) = state.room_linked_chunk_mut().insert_new_chunk_as_first(chunk) {
+                error!("error when inserting the previous chunk into its linked chunk: {err}");
+
+                state
+                    .store
+                    .handle_linked_chunk_updates(linked_chunk_id, vec![Update::Clear])
+                    .await?;
+
+                return Err(err.into());
+            }
+
+            // The chunk comes from the store, which needs no update for it.
+            let _ = state.room_linked_chunk_mut().store_updates().take();
+
+            if let ChunkContent::Items(events) = content
+                && !events.is_empty()
+            {
+                trace!("reloaded chunk from disk behind a gap ({} items)", events.len());
+                let diffs = state.room_linked_chunk_mut().updates_as_vector_diffs();
+
+                // As for any chunk reloaded from disk: a pending receipt may
+                // acknowledge one of these events, and the diffs go out while
+                // the lock their indices depend on is held.
+                state.post_process_upserted_events(empty(), None).await?;
+                state.update_sender.send(
+                    RoomEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs {
+                        diffs,
+                        origin: EventsOrigin::Cache,
+                    }),
+                    Some(RoomEventCacheGenericUpdate { room_id: self.room_id.clone() }),
+                );
+
+                return Ok(Some(events));
+            }
+        }
+    }
+
     async fn conclude_backwards_pagination_from_network(
         &self,
         events: Vec<Event>,
