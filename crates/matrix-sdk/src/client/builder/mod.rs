@@ -740,8 +740,10 @@ impl ClientBuilder {
         let thread_subscriptions_catchup = OnceCell::new();
 
         #[cfg(feature = "experimental-search")]
-        let search_index =
-            SearchIndex::new(Arc::new(Mutex::new(HashMap::new())), self.search_index_store_kind);
+        let search_index = SearchIndex::new(
+            Arc::new(Mutex::new(Some(HashMap::new()))),
+            self.search_index_store_kind,
+        );
 
         let inner = ClientInner::new(
             auth_ctx,

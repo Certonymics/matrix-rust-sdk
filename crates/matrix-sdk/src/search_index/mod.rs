@@ -63,8 +63,9 @@ pub enum SearchIndexStoreKind {
 /// Object that handles inteeraction with [`RoomIndex`]'s for search
 #[derive(Clone, Debug)]
 pub struct SearchIndex {
-    /// HashMap that links each joined room to its RoomIndex
-    room_indexes: Arc<Mutex<HashMap<OwnedRoomId, RoomIndex>>>,
+    /// HashMap that links each joined room to its RoomIndex; `None` once the
+    /// index is closed.
+    room_indexes: Arc<Mutex<Option<HashMap<OwnedRoomId, RoomIndex>>>>,
 
     /// Base directory that stores the directories for each RoomIndex
     search_index_store_kind: SearchIndexStoreKind,
@@ -73,7 +74,7 @@ pub struct SearchIndex {
 impl SearchIndex {
     /// Create a new [`SearchIndex`]
     pub fn new(
-        room_indexes: Arc<Mutex<HashMap<OwnedRoomId, RoomIndex>>>,
+        room_indexes: Arc<Mutex<Option<HashMap<OwnedRoomId, RoomIndex>>>>,
         search_index_store_kind: SearchIndexStoreKind,
     ) -> Self {
         Self { room_indexes, search_index_store_kind }
@@ -86,21 +87,46 @@ impl SearchIndex {
             search_index_store_kind: &self.search_index_store_kind,
         }
     }
+
+    /// Close this [`SearchIndex`] for good: waits for the operation in
+    /// progress, and every later one fails with [`IndexError::Closed`].
+    ///
+    /// The event cache's tasks index what they receive for as long as the
+    /// [`Client`](crate::Client) lives, and an index missing on disk is created
+    /// again. Call this before deleting the index's directory.
+    pub async fn close(&self) {
+        self.room_indexes.lock().await.take();
+    }
 }
 
 /// Object that represents an acquired [`SearchIndex`].
 #[derive(Debug)]
 pub struct SearchIndexGuard<'a> {
-    /// Guard around the [`RoomIndex`] map
-    index_map: MutexGuard<'a, HashMap<OwnedRoomId, RoomIndex>>,
+    /// Guard around the [`RoomIndex`] map; `None` once the index is closed.
+    index_map: MutexGuard<'a, Option<HashMap<OwnedRoomId, RoomIndex>>>,
 
     /// Base directory that stores the directories for each RoomIndex
     search_index_store_kind: &'a SearchIndexStoreKind,
 }
 
 impl SearchIndexGuard<'_> {
-    fn create_index(&self, room_id: &RoomId) -> Result<RoomIndex, IndexError> {
-        let index = match self.search_index_store_kind {
+    /// The [`RoomIndex`] of the given room, created if there is none yet.
+    fn room_index(&mut self, room_id: &RoomId) -> Result<&mut RoomIndex, IndexError> {
+        let index_map = self.index_map.as_mut().ok_or(IndexError::Closed)?;
+
+        if !index_map.contains_key(room_id) {
+            let index = Self::create_index(self.search_index_store_kind, room_id)?;
+            index_map.insert(room_id.to_owned(), index);
+        }
+
+        Ok(index_map.get_mut(room_id).expect("index should exist"))
+    }
+
+    fn create_index(
+        search_index_store_kind: &SearchIndexStoreKind,
+        room_id: &RoomId,
+    ) -> Result<RoomIndex, IndexError> {
+        let index = match search_index_store_kind {
             SearchIndexStoreKind::UnencryptedDirectory(path) => {
                 RoomIndexBuilder::new_on_disk(path.to_path_buf(), room_id).unencrypted().build()?
             }
@@ -126,14 +152,7 @@ impl SearchIndexGuard<'_> {
         operation: RoomIndexOperation,
         room_id: &RoomId,
     ) -> Result<(), IndexError> {
-        if !self.index_map.contains_key(room_id) {
-            let index = self.create_index(room_id)?;
-            self.index_map.insert(room_id.to_owned(), index);
-        }
-
-        let index = self.index_map.get_mut(room_id).expect("index should exist");
-
-        index.execute(operation)
+        self.room_index(room_id)?.execute(operation)
     }
 
     /// Handle a [`RoomIndexOperation`] in the [`RoomIndex`] of a given
@@ -146,14 +165,7 @@ impl SearchIndexGuard<'_> {
         operations: Vec<RoomIndexOperation>,
         room_id: &RoomId,
     ) -> Result<(), IndexError> {
-        if !self.index_map.contains_key(room_id) {
-            let index = self.create_index(room_id)?;
-            self.index_map.insert(room_id.to_owned(), index);
-        }
-
-        let index = self.index_map.get_mut(room_id).expect("index should exist");
-
-        index.bulk_execute(operations)
+        self.room_index(room_id)?.bulk_execute(operations)
     }
 
     /// Search a [`Room`]'s index for the query and return at most
@@ -165,14 +177,7 @@ impl SearchIndexGuard<'_> {
         pagination_offset: Option<usize>,
         room_id: &RoomId,
     ) -> Result<Vec<(f32, OwnedEventId)>, IndexError> {
-        if !self.index_map.contains_key(room_id) {
-            let index = self.create_index(room_id)?;
-            self.index_map.insert(room_id.to_owned(), index);
-        }
-
-        let index = self.index_map.get_mut(room_id).expect("index should exist");
-
-        index.search(query, max_number_of_results, pagination_offset)
+        self.room_index(room_id)?.search(query, max_number_of_results, pagination_offset)
     }
 
     /// Given a [`TimelineEvent`] this function will derive a
@@ -505,7 +510,35 @@ mod tests {
         event_id, events::room::message::RoomMessageEventContentWithoutRelation, room_id, user_id,
     };
 
+    use super::*;
     use crate::test_utils::mocks::MatrixMockServer;
+
+    // A closed account's folder is deleted, and an index write that was still
+    // going, or one that came later, made its files again.
+    #[cfg(feature = "experimental-search")]
+    #[async_test]
+    async fn test_close_waits_for_a_write_and_refuses_later_ones() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("search-index");
+        let index = SearchIndex::new(
+            Arc::new(Mutex::new(Some(HashMap::new()))),
+            SearchIndexStoreKind::EncryptedDirectory(path.clone(), "key".to_owned()),
+        );
+        let room_id = room_id!("!room_id:localhost");
+
+        let mut writing = index.lock().await;
+        let mut close = Box::pin(index.close());
+        assert!(futures_util::poll!(&mut close).is_pending(), "closed under a write");
+        writing.bulk_execute(vec![], room_id).unwrap();
+        drop(writing);
+        close.await;
+
+        std::fs::remove_dir_all(&path).unwrap();
+        let mut later = index.lock().await;
+        assert!(matches!(later.bulk_execute(vec![], room_id), Err(IndexError::Closed)));
+        assert!(matches!(later.search("word", 1, None, room_id), Err(IndexError::Closed)));
+        assert!(!path.exists());
+    }
 
     #[cfg(feature = "experimental-search")]
     #[async_test]
